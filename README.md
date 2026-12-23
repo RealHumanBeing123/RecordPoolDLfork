@@ -10,7 +10,7 @@ pip install --no-deps https://github.com/RealHumanBeing123/RecordPoolDLfork/arch
 pip install "selenium>=4.10"
 
 bpmsupreme-dl login                                   # once: log in to the pools in the Edge window, then close it
-bpmsupreme-dl download "<list page URL>" --out "C:\\Music\\BPM" --pages 2
+bpmsupreme-dl download "<list page URL>" --out "C:\Music\BPM" --pages 2
 ```
 
 - Uses **Microsoft Edge** (default on Windows) through Selenium 4; `--browser chrome` also works.
