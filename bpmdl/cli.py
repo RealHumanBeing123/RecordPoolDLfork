@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -37,9 +38,27 @@ def say(msg: str) -> None:
     print(msg, flush=True)
 
 
-def make_driver(browser: str, profile: Path, out_dir: Path | None, headless: bool,
-                driver_path: str | None = None):
-    profile.mkdir(parents=True, exist_ok=True)
+def kill_profile_browsers(profile: Path) -> int:
+    """Windows: close leftover Edge/Chrome processes that still hold THIS tool's profile folder
+    (for example the login window, or a crashed earlier run). Normal browsers are not touched
+    because only processes whose command line contains our profile path are stopped."""
+    if os.name != "nt":
+        return 0
+    ps = ("$p=[regex]::Escape('%s'); $n=0; "
+          "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match $p -and "
+          "$_.Name -match '^(msedge|chrome)\\.exe$' } | ForEach-Object { "
+          "Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue; $n++ }; $n"
+          % str(profile).replace("'", "''"))
+    try:
+        r = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True,
+                           text=True, timeout=60, creationflags=0x08000000)
+        time.sleep(1.5)
+        return int((r.stdout or "0").strip().splitlines()[-1] or 0)
+    except Exception:
+        return 0
+
+
+def _build(browser, profile, out_dir, headless, driver_path, extra):
     if browser == "edge":
         from selenium.webdriver.edge.options import Options
         from selenium.webdriver.edge.service import Service
@@ -52,8 +71,8 @@ def make_driver(browser: str, profile: Path, out_dir: Path | None, headless: boo
     opts.add_argument("--no-first-run")
     opts.add_argument("--no-default-browser-check")
     opts.add_argument("--disable-infobars")
-    for extra in os.environ.get("BPMDL_EXTRA_ARGS", "").split():   # for testing / odd setups
-        opts.add_argument(extra)
+    for e in extra + os.environ.get("BPMDL_EXTRA_ARGS", "").split():   # retries / testing / odd setups
+        opts.add_argument(e)
     if headless:
         opts.add_argument("--headless=new")
         opts.add_argument("--window-size=1400,1000")
@@ -68,18 +87,31 @@ def make_driver(browser: str, profile: Path, out_dir: Path | None, headless: boo
     kwargs = {"options": opts}
     if driver_path:
         kwargs["service"] = Service(executable_path=driver_path)
-    try:
-        driver = ctor(**kwargs)
-    except WebDriverException as e:
-        text = str(e)
-        if "user data directory is already in use" in text or "already running" in text.lower():
-            raise SystemExit("This BPM Supreme browser profile is already open in another window. "
-                             "Close that window and try again.")
-        raise SystemExit(f"Could not start {browser.title()}: {text.splitlines()[0]}\n"
-                         "Make sure Microsoft Edge is installed and that this PC can reach "
-                         "Microsoft's driver download (Selenium downloads it on first run).")
-    driver.implicitly_wait(0.5)
-    return driver
+    return ctor(**kwargs)
+
+
+def make_driver(browser: str, profile: Path, out_dir: Path | None, headless: bool,
+                driver_path: str | None = None):
+    profile = Path(profile)
+    profile.mkdir(parents=True, exist_ok=True)
+    attempts = [[], ["--disable-gpu", "--no-sandbox", "--disable-dev-shm-usage",
+                     "--disable-features=msEdgeSidebarV2"]]
+    last = ""
+    for n, extra in enumerate(attempts):
+        if n == 1:
+            say("Browser did not start; closing leftover windows of this tool and retrying...")
+            kill_profile_browsers(profile)
+        try:
+            driver = _build(browser, profile, out_dir, headless, driver_path, extra)
+            driver.implicitly_wait(0.5)
+            return driver
+        except WebDriverException as e:
+            last = str(e)
+    first = last.splitlines()[0] if last else "unknown error"
+    raise SystemExit(f"Could not start {browser.title()}: {first}\n"
+                     "Close every Edge window that this tool opened (including the login window) "
+                     "and try again. If it keeps failing, check that Microsoft Edge is up to date and "
+                     "that this PC can reach Microsoft's driver download (first run only).")
 
 
 def needs_login(driver, pool=None) -> bool:
@@ -141,6 +173,17 @@ def wait_for_new_file(out_dir: Path, before: set[str], timeout: int = 90) -> boo
     return False
 
 
+def dump_page(driver, out: Path, pool) -> None:
+    """Save the page the tool is looking at, so selectors can be fixed from it."""
+    try:
+        f = out / f"_{pool.id}_debug_page.html"
+        f.write_text(driver.page_source, encoding="utf-8")
+        say(f"Saved the page this tool was looking at to {f} (you can send it to whoever fixes the "
+            "selectors; it may contain your username, so look before sharing).")
+    except Exception:
+        pass
+
+
 def cmd_login(a) -> int:
     driver = make_driver(a.browser, Path(a.profile), None, False, a.driver_path)
     try:
@@ -149,7 +192,8 @@ def cmd_login(a) -> int:
             if n == 0:
                 driver.get(cls.start_url)
             else:
-                driver.execute_script("window.open(arguments[0], '_blank')", cls.start_url)
+                driver.switch_to.new_window("tab")      # a real tab (window.open gets popup-blocked)
+                driver.get(cls.start_url)
         say("Log in to the record pool site(s) in the window that opened (one tab each). "
             "Close the window when you're done.")
         while True:
@@ -190,6 +234,7 @@ def cmd_download(a) -> int:
         for page in range(1, a.pages + 1):
             items = pool.collect(driver, a.tracks)
             if not items:
+                dump_page(driver, out, pool)
                 say(f"ERROR: no downloadable tracks found on page {page}. The link may not be a "
                     f"list page, your account may not have access, or {pool.name} changed its layout.")
                 return 2 if page == 1 else 0
@@ -200,6 +245,8 @@ def cmd_download(a) -> int:
                     pool.fire(driver, item)
                 except WebDriverException as e:
                     say(f"  could not start file {i}: {str(e).splitlines()[0][:100]}")
+                    if "Download Now" in str(e):
+                        dump_page(driver, out, pool)
                     continue
                 if not wait_for_new_file(out, before):
                     say("  (no new file appeared for this one; continuing)")

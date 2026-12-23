@@ -8,6 +8,7 @@ A pool provides:
 """
 from __future__ import annotations
 
+import re
 import time
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
@@ -156,62 +157,130 @@ class Beatjunkies(Pool):
         return True
 
 
+_UP = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+_LOW = "abcdefghijklmnopqrstuvwxyz"
+
+
+def _text_xpath(tags: str, phrase: str) -> str:
+    """XPath for elements whose visible text contains `phrase` (case-insensitive)."""
+    parts = [f"//{t}[contains(translate(normalize-space(.), '{_LOW}', '{_UP}'), '{phrase.upper()}')]"
+             for t in tags.split("|")]
+    return " | ".join(parts)
+
+
 class DJCity(Pool):
+    """DJCity. Accepts a single record page (https://www.djcity.com/records/<id>-<name>) or a list
+    page. For each record the tool rates it (DJCity requires a rating) and presses Download Now."""
     id, name = "djcity", "DJCity"
     domains = ("djcity.com",)
-    start_url = "https://www.djcity.com/uk/digital/records.aspx?p=1"
+    start_url = "https://www.djcity.com/"
+    RECORD = re.compile(r"/records/\d+", re.I)
+    DOWNLOAD_PHRASES = ("DOWNLOAD NOW", "DOWNLOAD")
 
     def logged_out(self, driver):
-        return bool(driver.find_elements(By.LINK_TEXT, "Sign In"))
+        return bool(driver.find_elements(By.LINK_TEXT, "Sign In")) or \
+            bool(driver.find_elements(By.LINK_TEXT, "Log In"))
 
+    # --- list / record discovery ------------------------------------------------------
     def collect(self, driver, limit=0, wait=15):
         self.list_url = driver.current_url
-        try:
-            WebDriverWait(driver, wait).until(EC.presence_of_element_located(
-                (By.CSS_SELECTOR, ".float_left.page_left")))
-        except TimeoutException:
-            return []
-        page = driver.find_element(By.CSS_SELECTOR, ".float_left.page_left")
-        links = page.find_elements(By.CSS_SELECTOR, ".downloadBtn")
-        if limit > 0:
-            links = links[:limit]
-        track_pages = [u for u in (l.get_attribute("href") for l in links) if u]
-        rating = int(self.options.get("djcity_rating", 4))
-        files = []
-        for n, link in enumerate(track_pages, 1):
-            print(f"  reading track page {n}/{len(track_pages)}", flush=True)
-            driver.get(link)
-            # DJCity wants the song rated before it allows the download. Tracks that were
-            # already rated are skipped, as in the original tool.
-            stars = driver.find_elements(By.CSS_SELECTOR, ".rating-stars")
-            if not stars:
-                continue
-            try:
-                stars[0].find_element(By.CSS_SELECTOR, f'[data-value="{rating}"]').click()
-            except WebDriverException:
-                continue
-            time.sleep(0.5)
-            for d in driver.find_elements(By.CSS_SELECTOR, ".float_right.reviw_tdonw"):
+        if self.RECORD.search(urlparse(driver.current_url).path):
+            return [driver.current_url]                      # a single record page
+        time.sleep(2)
+        urls, seen = [], set()
+        anchors = driver.find_elements(By.CSS_SELECTOR, "a[href*='/records/']")
+        anchors += driver.find_elements(By.CSS_SELECTOR, ".float_left.page_left .downloadBtn")  # old layout
+        for a in anchors:
+            href = a.get_attribute("href") or ""
+            is_record = bool(self.RECORD.search(urlparse(href).path))
+            if (is_record or "downloadBtn" in (a.get_attribute("class") or "")) and href not in seen:
+                seen.add(href)
+                urls.append(href)
+        return urls[:limit] if limit > 0 else urls
+
+    # --- one record ---------------------------------------------------------------------
+    def _rate(self, driver) -> bool:
+        n = int(self.options.get("djcity_rating", 4))
+        for css in (f'.rating-stars [data-value="{n}"]', f'[class*="rating"] [data-value="{n}"]',
+                    f'[class*="rating"] [data-rating="{n}"]', f'[data-value="{n}"]'):
+            for el in driver.find_elements(By.CSS_SELECTOR, css):
                 try:
-                    url = d.find_element(By.CSS_SELECTOR, "a").get_attribute("href")
-                except NoSuchElementException:
+                    if el.is_displayed():
+                        _js_click(driver, el)
+                        time.sleep(0.8)
+                        return True
+                except WebDriverException:
                     continue
-                if url:
-                    files.append(url)
-        return files
+        return False
+
+    def _download_button(self, driver):
+        for phrase in self.DOWNLOAD_PHRASES:
+            for el in driver.find_elements(By.XPATH, _text_xpath("a|button", phrase)):
+                try:
+                    if el.is_displayed():
+                        return el
+                except WebDriverException:
+                    continue
+        return None
 
     def fire(self, driver, item):
-        driver.get(item)
+        if driver.current_url.split("#")[0] != item.split("#")[0]:
+            driver.get(item)
+            time.sleep(1.5)
+        rated = False
+        btn = self._download_button(driver)
+        if btn is None:
+            rated = self._rate(driver)                   # some records only show the button after rating
+            btn = self._download_button(driver)
+        if btn is None:
+            old = [d.find_element(By.CSS_SELECTOR, "a").get_attribute("href")       # old site layout
+                   for d in driver.find_elements(By.CSS_SELECTOR, ".float_right.reviw_tdonw")]
+            if old:
+                for url in filter(None, old):
+                    driver.get(url)
+                    time.sleep(0.8)
+                return
+            raise WebDriverException("no 'Download Now' button found on " + item)
+        handles = list(driver.window_handles)
+        _js_click(driver, btn)
+        time.sleep(1.2)
+        if not rated and self._rate(driver):             # rating pop-up after pressing the button
+            btn = self._download_button(driver)
+            if btn is not None:
+                _js_click(driver, btn)
+                time.sleep(1.0)
+        # close any tab the site opened for the download and go back to our tab
+        for h in list(driver.window_handles):
+            if h not in handles:
+                try:
+                    driver.switch_to.window(h)
+                    driver.close()
+                except WebDriverException:
+                    pass
+        driver.switch_to.window(handles[0])
 
     def next_page(self, driver):
-        parts = urlparse(self.list_url)
+        self.back_to_list(driver)
+        for xp in ("//a[@rel='next']", _text_xpath("a", "NEXT"), "//a[contains(text(), '\u203a')]",
+                   "//a[contains(text(), '\u00bb')]"):
+            for el in driver.find_elements(By.XPATH, xp):
+                try:
+                    if el.is_displayed():
+                        _js_click(driver, el)
+                        time.sleep(2)
+                        self.list_url = driver.current_url
+                        return True
+                except WebDriverException:
+                    continue
+        parts = urlparse(self.list_url)                  # old layout: ?p=N
         q = dict(parse_qsl(parts.query, keep_blank_values=True))
-        q["p"] = str(int(q.get("p", "1")) + 1)
-        nxt = urlunparse(parts._replace(query=urlencode(q)))
-        driver.get(nxt)
-        if not driver.find_elements(By.CSS_SELECTOR, ".float_left.page_left .downloadBtn"):
+        if "p" not in q and "page" not in q:
             return False
-        return True
+        key = "p" if "p" in q else "page"
+        q[key] = str(int(q[key]) + 1)
+        driver.get(urlunparse(parts._replace(query=urlencode(q))))
+        self.list_url = driver.current_url
+        return bool(self.collect(driver, 1))
 
 
 POOLS = {p.id: p for p in (BPMSupreme, Beatjunkies, DJCity)}
