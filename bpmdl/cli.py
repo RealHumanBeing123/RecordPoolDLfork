@@ -1,8 +1,8 @@
-"""BPM Supreme downloader that runs without prompts.
+"""Prompt-free record pool downloader (BPM Supreme, DJCity, Beatjunkies) used by TuneHarbor.
 
 Usage:
-    bpmsupreme-dl login    [--profile DIR] [--browser edge|chrome]
-    bpmsupreme-dl download URL --out DIR [--profile DIR] [--pages N] [--tracks N]
+    bpmsupreme-dl login    [--site all|bpmsupreme|djcity|beatjunkies] [--profile DIR] [--browser edge|chrome]
+    bpmsupreme-dl download URL --out DIR [--profile DIR] [--pages N] [--tracks N] [--pool NAME]
                                [--browser edge|chrome] [--headless] [--login-wait SECONDS]
 
 It drives Microsoft Edge (pre-installed on Windows) with its OWN profile folder, so it never
@@ -27,32 +27,8 @@ from selenium.common.exceptions import (
     WebDriverException,
 )
 from selenium.webdriver.common.by import By
-from selenium.webdriver.support import expected_conditions as EC
-from selenium.webdriver.support.ui import WebDriverWait
 
-START_URL = "https://app.bpmsupreme.com/new-releases/classic/audio"
-
-# Everything that depends on BPM Supreme's page layout lives here, so it is easy to fix
-# if the site changes (these are the selectors the original recordpool-dl used).
-SEL = {
-    "table": (By.CLASS_NAME, "table-media"),
-    "row": (By.CLASS_NAME, "row-container"),
-    "genre": (By.XPATH, ".//*[@class='col-category link']"),
-    "tags": (By.CLASS_NAME, "row-tags"),
-    "download_tag": (By.XPATH, ".//*[@class='tag-view ']"),
-    "pagination": (By.CLASS_NAME, "pagination"),
-    "selected_page": (By.CLASS_NAME, "selected"),
-    "next": (By.XPATH, ".//*[contains(text(), '\u203a')]"),
-    "password": (By.CSS_SELECTOR, "input[type=password]"),
-    "error_popup": (By.XPATH, ".//*[@class='sweet-alert showSweetAlert visible']"),
-}
-
-# Versions you probably do not want (kept from the original tool).
-TRACK_IGNORE = {"Short Edit", "Clean Short Edit", "Dirty Short Edit",
-                "Quick Hit Clean", "Quick Hit", "Quick Hit Dirty"}
-GENRE_IGNORE = {"Alternative", "Bachata", "Banda", "Country", "Corrido", "Cumbia", "Cumbias",
-                "Dancehall", "Dembow", "Drum Loops", "Latin Pop", "Mambo", "Mariachi", "Norteno",
-                "Reggae", "Reggaeton", "Rock", "Salsa", "Scratch Tools", "Soca"}
+from .pools import POOLS, pool_for_url
 
 PARTIAL_SUFFIXES = (".crdownload", ".tmp", ".part")
 
@@ -106,58 +82,30 @@ def make_driver(browser: str, profile: Path, out_dir: Path | None, headless: boo
     return driver
 
 
-def needs_login(driver) -> bool:
+def needs_login(driver, pool=None) -> bool:
     url = driver.current_url.lower()
     if any(w in url for w in ("login", "signin", "sign-in")):
         return True
-    return bool(driver.find_elements(*SEL["password"]))
-
-
-def wait_for_login(driver, seconds: int) -> bool:
-    """Return True once the page no longer shows a login form."""
-    if not needs_login(driver):
+    if driver.find_elements(By.CSS_SELECTOR, "input[type=password]"):
         return True
-    say(f"Please log in to BPM Supreme in the browser window (waiting up to {seconds} s)...")
+    return bool(pool and pool.logged_out(driver))
+
+
+def wait_for_login(driver, seconds: int, pool=None) -> bool:
+    """Return True once the page no longer shows a login form."""
+    if not needs_login(driver, pool):
+        return True
+    say(f"Please log in to {pool.name if pool else 'the record pool'} in the browser window (waiting up to {seconds} s)...")
     end = time.time() + seconds
     while time.time() < end:
         time.sleep(2)
         try:
-            if not needs_login(driver):
+            if not needs_login(driver, pool):
                 time.sleep(1.5)
                 return True
         except WebDriverException:
             return False
     return False
-
-
-def close_error_popup(driver) -> None:
-    for el in driver.find_elements(*SEL["error_popup"]):
-        try:
-            driver.execute_script("arguments[0].click()", el.find_element(By.CLASS_NAME, "confirm"))
-            time.sleep(0.5)
-        except WebDriverException:
-            pass
-
-
-def collect_downloads(driver, limit: int = 0, wait: int = 15) -> list:
-    """Clickable download elements on the current page (after filtering)."""
-    try:
-        WebDriverWait(driver, wait).until(EC.visibility_of_element_located(SEL["table"]))
-    except TimeoutException:
-        return []
-    rows = driver.find_element(*SEL["table"]).find_elements(*SEL["row"])
-    if limit > 0:
-        rows = rows[:limit]
-    found = []
-    for row in rows:
-        try:
-            if row.find_element(*SEL["genre"]).text in GENRE_IGNORE:
-                continue
-            tags = row.find_element(*SEL["tags"]).find_elements(*SEL["download_tag"])
-        except NoSuchElementException:
-            continue
-        found.extend(t for t in tags if t.text not in TRACK_IGNORE)
-    return found
 
 
 def download_files_in(out_dir: Path) -> set[str]:
@@ -193,27 +141,17 @@ def wait_for_new_file(out_dir: Path, before: set[str], timeout: int = 90) -> boo
     return False
 
 
-def next_page(driver) -> bool:
-    close_error_popup(driver)
-    try:
-        container = driver.find_element(*SEL["pagination"])
-        el = container.find_element(*SEL["next"])
-        if "disabled" in (el.get_attribute("class") or "") or not el.is_displayed():
-            return False
-        before = driver.current_url
-        driver.execute_script("arguments[0].click()", el)
-    except (NoSuchElementException, ElementNotInteractableException,
-            ElementClickInterceptedException, TimeoutException):
-        return False
-    time.sleep(1.5)
-    return True
-
-
 def cmd_login(a) -> int:
     driver = make_driver(a.browser, Path(a.profile), None, False, a.driver_path)
     try:
-        driver.get(START_URL)
-        say("Log in to BPM Supreme in the window that opened. Close the window when you're done.")
+        wanted = [POOLS[a.site]] if a.site != "all" else list(POOLS.values())
+        for n, cls in enumerate(wanted):
+            if n == 0:
+                driver.get(cls.start_url)
+            else:
+                driver.execute_script("window.open(arguments[0], '_blank')", cls.start_url)
+        say("Log in to the record pool site(s) in the window that opened (one tab each). "
+            "Close the window when you're done.")
         while True:
             time.sleep(1)
             try:
@@ -230,38 +168,47 @@ def cmd_login(a) -> int:
 
 
 def cmd_download(a) -> int:
+    cls = POOLS.get(a.pool) if a.pool else pool_for_url(a.url)
+    if cls is None:
+        say("ERROR: this link is not from a supported record pool (BPM Supreme, DJCity, "
+            "Beatjunkies). Use --pool to force one.")
+        return 4
+    pool = cls({"djcity_rating": a.djcity_rating})
     out = Path(a.out).resolve()
     driver = make_driver(a.browser, Path(a.profile), out, a.headless, a.driver_path)
     total = 0
     try:
+        say(f"Pool: {pool.name}")
         driver.get(a.url)
-        if not wait_for_login(driver, a.login_wait):
+        if not wait_for_login(driver, a.login_wait, pool):
             say("ERROR: not logged in. Run the login step first (TuneHarbor: Tools tab, select "
-                "recordpool-dl, 'Open console').")
+                "the BPM Supreme downloader, 'Open console (log in / set up)').")
             return 3
-        if driver.current_url.rstrip("/") != a.url.rstrip("/") and "bpmsupreme" in driver.current_url:
+        if pool.id == "bpmsupreme" and driver.current_url.rstrip("/") != a.url.rstrip("/") \
+                and "bpmsupreme" in driver.current_url:
             driver.get(a.url)       # after login the site may redirect elsewhere
         for page in range(1, a.pages + 1):
-            tracks = collect_downloads(driver, a.tracks)
-            if not tracks:
+            items = pool.collect(driver, a.tracks)
+            if not items:
                 say(f"ERROR: no downloadable tracks found on page {page}. The link may not be a "
-                    "list page, your account may not have access, or BPM Supreme changed its layout.")
+                    f"list page, your account may not have access, or {pool.name} changed its layout.")
                 return 2 if page == 1 else 0
-            say(f"Page {page}/{a.pages}: {len(tracks)} file(s)")
-            for i, t in enumerate(tracks, 1):
+            say(f"Page {page}/{a.pages}: {len(items)} file(s)")
+            for i, item in enumerate(items, 1):
                 before = download_files_in(out)
                 try:
-                    driver.execute_script("arguments[0].click()", t)
-                except StaleElementReferenceException:
+                    pool.fire(driver, item)
+                except WebDriverException as e:
+                    say(f"  could not start file {i}: {str(e).splitlines()[0][:100]}")
                     continue
                 if not wait_for_new_file(out, before):
                     say("  (no new file appeared for this one; continuing)")
                 total += 1
-                pct = int(((page - 1) + i / len(tracks)) * 100 / a.pages)
-                say(f"  file {i}/{len(tracks)} requested ({pct}%)")
+                pct = int(((page - 1) + i / len(items)) * 100 / a.pages)
+                say(f"  file {i}/{len(items)} requested ({pct}%)")
             if not wait_for_downloads(out):
                 say("WARNING: some downloads were still running after 3 minutes.")
-            if page < a.pages and not next_page(driver):
+            if page < a.pages and not pool.next_page(driver):
                 say("No more pages.")
                 break
     finally:
@@ -279,15 +226,20 @@ def main(argv: list[str] | None = None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     for name in ("login", "download"):
         p = sub.add_parser(name)
-        p.add_argument("--profile", default=default_profile, help="browser profile folder (keeps your login)")
+        p.add_argument("--profile", default=default_profile, help="browser profile folder (keeps your logins)")
         p.add_argument("--browser", choices=("edge", "chrome"), default="edge")
         p.add_argument("--driver-path", default=None, help="use this browser driver instead of auto-download")
+    sub.choices["login"].add_argument("--site", choices=["all", *POOLS], default="all",
+                                      help="which record pool(s) to open for login")
     d = sub.choices["download"]
-    d.add_argument("url", help="a BPM Supreme list page (new releases, a filtered list, a crate...)")
+    d.add_argument("url", help="a list page from BPM Supreme, DJCity or Beatjunkies")
     d.add_argument("--out", required=True, help="folder to save files in")
+    d.add_argument("--pool", choices=list(POOLS), default=None, help="force a pool (normally detected from the link)")
     d.add_argument("--pages", type=int, default=1, help="how many pages to go through")
     d.add_argument("--tracks", type=int, default=0, help="max tracks per page (0 = all)")
-    d.add_argument("--headless", action="store_true", help="hide the browser window (needs a saved login)")
+    d.add_argument("--djcity-rating", type=int, default=4, choices=[1, 2, 3, 4, 5],
+                   help="DJCity needs a track rated before download; stars to give (default 4)")
+    d.add_argument("--headless", action="store_true", help="hide the browser window (needs saved logins)")
     d.add_argument("--login-wait", type=int, default=300, help="seconds to wait for you to log in")
     a = ap.parse_args(argv)
     return cmd_login(a) if a.cmd == "login" else cmd_download(a)

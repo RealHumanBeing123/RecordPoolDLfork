@@ -1,6 +1,6 @@
 # Recordpool Downloader (TuneHarbor fork)
 
-**This fork adds `bpmsupreme-dl`**, a prompt-free BPM Supreme downloader made for
+**This fork adds `bpmsupreme-dl`**, a prompt-free downloader for **BPM Supreme, DJCity and Beatjunkies** made for
 [TuneHarbor](https://github.com/RealHumanBeing123/RecordPoolDLfork) but usable on its own (the original tools below are unchanged):
 
 [The original is available here.](https://github.com/Esgrove/recordpool-dl)
@@ -9,17 +9,20 @@
 pip install --no-deps https://github.com/RealHumanBeing123/RecordPoolDLfork/archive/refs/heads/main.zip
 pip install "selenium>=4.10"
 
-bpmsupreme-dl login                                   # once: log in in the Edge window, then close it
-bpmsupreme-dl download "<BPM Supreme list URL>" --out "C:\\Music\\BPM" --pages 2
+bpmsupreme-dl login                                   # once: log in to the pools in the Edge window, then close it
+bpmsupreme-dl download "<list page URL>" --out "C:\\Music\\BPM" --pages 2
 ```
 
 - Uses **Microsoft Edge** (default on Windows) through Selenium 4; `--browser chrome` also works.
 - Uses its **own browser profile** (`--profile`, default `~/.bpmsupreme-dl/profile`), so your normal
   browser can stay open and the login is remembered.
-- Takes the page URL (new releases, a filtered list, a crate...) and a save folder; no prompts.
+- The pool is detected from the link (`--pool` forces one). Takes the page URL (new releases, a filtered list, a crate...) and a save folder; no prompts.
   Filter genres on the website and paste that URL.
-- Needs your own BPM Supreme subscription. The page selectors live in `SEL` at the top of
-  `bpmdl/cli.py` and may need updating if the website changes.
+- DJCity wants a track rated before it allows the download; the tool gives `--djcity-rating` stars (default 4)
+  and skips tracks you already rated, like the original.
+- Needs your own subscriptions. Each site's page selectors live in `bpmdl/pools.py` and may need updating if a
+  website changes. Only BPM Supreme-style, DJCity-style and Beatjunkies-style pages are covered; all three were
+  tested only against mock pages, not the live sites.
 
 ---
 
