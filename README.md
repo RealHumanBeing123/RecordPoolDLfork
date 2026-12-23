@@ -1,3 +1,28 @@
+# Recordpool Downloader (TuneHarbor fork)
+
+**This fork adds `bpmsupreme-dl`**, a prompt-free BPM Supreme downloader made for
+[TuneHarbor](https://github.com/RealHumanBeing123/RecordPoolDLfork) but usable on its own (the original tools below are unchanged):
+
+```
+pip install --no-deps https://github.com/RealHumanBeing123/RecordPoolDLfork/archive/refs/heads/main.zip
+pip install "selenium>=4.10"
+
+bpmsupreme-dl login                                   # once: log in in the Edge window, then close it
+bpmsupreme-dl download "<BPM Supreme list URL>" --out "C:\\Music\\BPM" --pages 2
+```
+
+- Uses **Microsoft Edge** (default on Windows) through Selenium 4; `--browser chrome` also works.
+- Uses its **own browser profile** (`--profile`, default `~/.bpmsupreme-dl/profile`), so your normal
+  browser can stay open and the login is remembered.
+- Takes the page URL (new releases, a filtered list, a crate...) and a save folder; no prompts.
+  Filter genres on the website and paste that URL.
+- Needs your own BPM Supreme subscription. The page selectors live in `SEL` at the top of
+  `bpmdl/cli.py` and may need updating if the website changes.
+
+Original README follows.
+
+---
+
 # Recordpool Downloader
 
 [![Poetry](https://img.shields.io/endpoint?url=https://python-poetry.org/badge/v0.json)](https://python-poetry.org/)

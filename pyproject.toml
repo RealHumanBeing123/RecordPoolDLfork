@@ -4,7 +4,10 @@ version = "2.1.1"
 description = "Web automation tool for automatic DJ recordpool song downloads."
 authors = ["Akseli Lukkarila <esgrove@outlook.com>"]
 readme = "README.md"
-packages = [{ include = "src" }]
+packages = [{ include = "src" }, { include = "bpmdl" }]
+
+[tool.poetry.scripts]
+bpmsupreme-dl = "bpmdl.cli:main"
 
 [tool.poetry.dependencies]
 python = "^3.11"
